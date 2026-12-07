@@ -19,12 +19,15 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: write
+
 jobs:
   release:
     uses: ./.github/workflows/_publish.yml
     with:
       channel: stable
       ref: ${{ github.event.client_payload.ref || inputs.ref }}
-      version: ${{ github.event.client_payload.version || inputs.version }}
+      version: ${{ github.event.client_payload.version || inputs.version || '' }}
       verify_only: ${{ inputs.verify_only || false }}
     secrets: inherit

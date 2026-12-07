@@ -16,11 +16,13 @@ on:
         default: false
         type: boolean
 
-# 主线每次提交串行发布至共享 nightly 标签，保留等待队列不丢弃提交。
+permissions:
+  contents: write
+
+# 每次主线提交独立入队执行，单台 M4 自然串行发布，不丢弃任何提交。
 concurrency:
-  group: nightly-publish
+  group: nightly-${{ github.run_id }}
   cancel-in-progress: false
-  queue: max
 
 jobs:
   nightly:
