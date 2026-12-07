@@ -22,7 +22,7 @@ def configure(root):
         raise RuntimeError("目标目录已有已注册 runner，请先检查现有配置")
     support = root / "support"
     support.mkdir(exist_ok=True)
-    for name in ["apple-signing.py", "prepare-build-cache.sh"]:
+    for name in ["apple-signing.py"]:
         shutil.copy2(Path(__file__).with_name(name), support / name)
     python = shutil.which("python3")
     hook = support / "cleanup-signing.sh"
@@ -39,7 +39,7 @@ def configure(root):
         "ACTIONS_RUNNER_HOOK_JOB_COMPLETED": str(hook),
         "CARGO_HOME": str(root / "tools/cargo"),
         "RUSTUP_HOME": str(root / "tools/rustup"),
-        "CARGO_BUILD_JOBS": "4",
+        "CARGO_BUILD_JOBS": "8",
         "BUN_INSTALL_CACHE_DIR": str(root / "cache/bun"),
         "TAURI_BUNDLER_DMG_IGNORE_CI": "false",
     }

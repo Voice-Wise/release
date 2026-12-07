@@ -148,6 +148,8 @@ def generate(commits, api_key, strict=False):
 
 
 def write_outputs(notes, generated):
+    if notes_file := os.environ.get("NOTES_OUTPUT_FILE"):
+        Path(notes_file).write_text(notes, encoding="utf-8")
     output_path = os.environ.get("GITHUB_OUTPUT")
     if output_path:
         delimiter = f"notes_{uuid.uuid4().hex}"

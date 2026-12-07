@@ -1,4 +1,4 @@
-"""验证草稿发布顺序、失败保护、平台门禁及清理边界。"""
+"""验证纯 macOS 发版脚本的版本校验、清单生成、并发上传、失败清理与防覆盖门禁。"""
 
 import importlib.util
 import json
@@ -15,220 +15,205 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 
+def write_project_files(root: Path, version: str):
+    (root / "package.json").write_text(json.dumps({"name": "livetype", "version": version}), encoding="utf-8")
+    tauri_dir = root / "src-tauri"
+    tauri_dir.mkdir(parents=True, exist_ok=True)
+    (tauri_dir / "tauri.conf.json").write_text(
+        json.dumps({"productName": "LiveType", "version": version}), encoding="utf-8"
+    )
+    (tauri_dir / "Cargo.toml").write_text(f'[package]\nname = "livetype"\nversion = "{version}"\n', encoding="utf-8")
+
+
+def write_bundle_artifacts(root: Path, version: str, sig: str = "SIGNATURE_DATA"):
+    paths = []
+    for name, content in (
+        (f"LiveType_{version}_aarch64.app.tar.gz", b"tar-bytes"),
+        (f"LiveType_{version}_aarch64.app.tar.gz.sig", sig.encode("utf-8")),
+        (f"LiveType_{version}_aarch64.dmg", b"dmg-bytes"),
+    ):
+        file_path = root / name
+        file_path.write_bytes(content)
+        paths.append(str(file_path))
+    app_dir = root / "LiveType.app"
+    app_dir.mkdir()
+    paths.append(str(app_dir))
+    return paths
+
+
 class PublicationTests(unittest.TestCase):
     def setUp(self):
-        self.environment = patch.dict(os.environ, {
-            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2",
-            "GITHUB_SHA": "b" * 40, "RELEASE_VERSION": "0.1.29-nightly.1",
-            "SOURCE_COMMIT_SHA": "a" * 40,
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.old_cwd = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, self.old_cwd)
+        self.env = patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": "Voice-Wise/release",
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_NUMBER": "45",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_SHA": "b" * 40,
+            "GH_TOKEN": "token",
         })
-        self.environment.start()
-        self.addCleanup(self.environment.stop)
-        self.draft = {"id": 42, "draft": True, "tag_name": "build-nightly-123-2",
-                      "target_commitish": "b" * 40}
+        self.env.start()
+        self.addCleanup(self.env.stop)
 
-    def test_github_json_uses_utf8_even_with_a_legacy_windows_locale(self):
-        original_run = subprocess.run
+    def test_gh_decodes_utf8_json(self):
         expected = {"body": "中文公证说明"}
         raw = json.dumps(expected, ensure_ascii=False).encode("utf-8")
+        real_run = subprocess.run
+
         def emit_json(command, **kwargs):
-            return original_run([sys.executable, "-c",
-                                 f"import sys; sys.stdout.buffer.write({raw!r})"], **kwargs)
-        with patch.object(MODULE.subprocess, "run", side_effect=emit_json), \
-             patch.object(MODULE.subprocess, "_text_encoding", return_value="cp1252"):
-            self.assertEqual(MODULE.gh("api", "test-response"), expected)
+            return real_run([sys.executable, "-c", f"import sys; sys.stdout.buffer.write({raw!r})"], **kwargs)
 
-    def test_publish_uploads_manifest_before_replacing_old_release(self):
-        events = []
-        def call_api(repo, path, method="GET", payload=None):
-            events.append((method, path, payload))
-            return self.draft
-        def call_gh(*args):
-            events.append(args)
-        with patch.object(MODULE, "api", side_effect=call_api), \
-             patch.object(MODULE, "gh", side_effect=call_gh), \
+        with patch.object(MODULE.subprocess, "run", side_effect=emit_json):
+            self.assertEqual(MODULE.gh("api", "test"), expected)
+
+    def test_prepare_stable_validates_versions_and_blocks_existing_tag(self):
+        write_project_files(self.root, "2.2.0")
+        github_env = self.root / "github.env"
+        with patch.dict(os.environ, BUILD_REF="v2.2.0", EXPECTED_VERSION="2.2.0", GITHUB_ENV=str(github_env)), \
+             patch.object(MODULE, "git_head_sha", return_value="a" * 40), \
+             patch.object(MODULE, "find_release", return_value=None):
+            result = MODULE.prepare("Voice-Wise/release", "stable")
+        self.assertEqual(result["RELEASE_VERSION"], "2.2.0")
+        self.assertIn("SENTRY_RELEASE=voicewise@2.2.0", github_env.read_text(encoding="utf-8"))
+
+        with patch.dict(os.environ, BUILD_REF="v2.2.0", EXPECTED_VERSION="2.2.0"), \
+             patch.object(MODULE, "git_head_sha", return_value="a" * 40), \
+             patch.object(MODULE, "find_release", return_value={"id": 9}):
+            with self.assertRaisesRegex(RuntimeError, "已发布"):
+                MODULE.prepare("Voice-Wise/release", "stable")
+
+        with patch.dict(os.environ, BUILD_REF="v2.2.1"), \
+             patch.object(MODULE, "git_head_sha", return_value="a" * 40):
+            with self.assertRaisesRegex(RuntimeError, "不一致"):
+                MODULE.prepare("Voice-Wise/release", "stable")
+
+    def test_prepare_nightly_computes_and_patches_version(self):
+        write_project_files(self.root, "2.2.0")
+        with patch.object(MODULE, "git_head_sha", return_value="c" * 40):
+            result = MODULE.prepare("Voice-Wise/release", "nightly")
+        self.assertEqual(result["RELEASE_VERSION"], "2.2.1-nightly.1")
+        self.assertEqual(result["LIVETYPE_BUILD_COMMIT_SHA"], "c" * 40)
+        # prepare 阶段不修改源码文件，保证测试门禁在干净源码树运行。
+        self.assertEqual(json.loads((self.root / "package.json").read_text())["version"], "2.2.0")
+        MODULE.patch_version_files(result["RELEASE_VERSION"])
+        self.assertEqual(json.loads((self.root / "package.json").read_text())["version"], "2.2.1-nightly.1")
+        self.assertEqual(json.loads((self.root / "src-tauri/tauri.conf.json").read_text())["version"], "2.2.1-nightly.1")
+        self.assertIn('version = "2.2.1-nightly.1"', (self.root / "src-tauri/Cargo.toml").read_text())
+
+    def test_build_manifest_preserves_2_2_contract(self):
+        paths = write_bundle_artifacts(self.root, "2.2.1-nightly.1", "SIG_TEXT\n")
+        assets = MODULE.collect_macos_assets(paths, "2.2.1-nightly.1", "LiveType")
+        manifest = MODULE.build_manifest(
+            "Voice-Wise/release", "nightly", "2.2.1-nightly.1", "nightly", assets,
+            source_sha="A" * 40, pub_date="2026-12-08T00:00:00Z",
+        )
+        self.assertEqual(manifest["version"], "2.2.1-nightly.1")
+        self.assertEqual(manifest["source_commit_sha"], "a" * 40)
+        self.assertEqual(manifest["platforms"]["darwin-aarch64"]["signature"], "SIG_TEXT")
+        self.assertTrue(manifest["platforms"]["darwin-aarch64"]["url"].endswith("/releases/download/nightly/LiveType_2.2.1-nightly.1_darwin_aarch64.app.tar.gz"))
+        self.assertTrue(manifest["installers"]["platform_installers"]["darwin-aarch64"]["url"].endswith("/releases/download/nightly/LiveType_2.2.1-nightly.1_darwin_aarch64.dmg"))
+
+        with self.assertRaisesRegex(RuntimeError, "source_commit_sha"):
+            MODULE.build_manifest("Voice-Wise/release", "nightly", "2.2.1-nightly.1", "nightly", assets, source_sha="short")
+
+    def test_publish_nightly_uploads_all_assets_before_replacing_old_tag(self):
+        version = "2.2.1-nightly.1"
+        write_project_files(self.root, version)
+        paths = write_bundle_artifacts(self.root, version)
+        body_file = self.root / "notes.md"
+        body_file.write_text("## 更新内容\n\n- 极速构建\n", encoding="utf-8")
+        draft = {"id": 42, "draft": True, "tag_name": "build-nightly-123-2"}
+        uploaded = {}
+        api_calls = []
+
+        def fake_api(repo, path, method="GET", payload=None):
+            api_calls.append((method, path, payload))
+            return draft
+
+        def fake_gh(*args):
+            if args[:2] == ("release", "upload"):
+                file_path = Path(args[3])
+                uploaded[file_path.name] = file_path.read_bytes()
+            elif args[:2] == ("release", "delete"):
+                self.assertEqual(len(uploaded), 4)
+
+        with patch.dict(os.environ, RELEASE_VERSION=version, SOURCE_COMMIT_SHA="a" * 40,
+                        TAURI_ARTIFACT_PATHS=json.dumps(paths), RELEASE_BODY_FILE=str(body_file)), \
              patch.object(MODULE, "find_release", return_value={"id": 7}), \
-             patch.object(MODULE, "generate_manifest", return_value=Path("latest.json")):
-            MODULE.publish("owner/repo", "nightly", 42)
-        self.assertEqual([event[:2] for event in events], [
-            ("GET", "releases/42"), ("release", "upload"),
-            ("release", "delete"), ("PATCH", "releases/42"),
-        ])
-        self.assertEqual(events[-1][2], {"tag_name": "nightly", "draft": False, "make_latest": "false"})
+             patch.object(MODULE, "api", side_effect=fake_api), \
+             patch.object(MODULE, "gh", side_effect=fake_gh):
+            MODULE.publish("Voice-Wise/release", "nightly")
 
-    def test_invalid_manifest_preserves_public_release(self):
-        with patch.object(MODULE, "api", return_value=self.draft) as api, \
-             patch.object(MODULE, "find_release", return_value={"id": 7}), \
-             patch.object(MODULE, "generate_manifest", side_effect=RuntimeError("缺少签名")), \
-             patch.object(MODULE, "gh") as gh:
-            with self.assertRaises(RuntimeError):
-                MODULE.publish("owner/repo", "nightly", 42)
-        gh.assert_not_called()
-        api.assert_called_once_with("owner/repo", "releases/42")
-
-    def test_upload_failure_preserves_public_release(self):
-        with patch.object(MODULE, "api", return_value=self.draft) as api, \
-             patch.object(MODULE, "find_release", return_value={"id": 7}), \
-             patch.object(MODULE, "generate_manifest", return_value=Path("latest.json")), \
-             patch.object(MODULE, "gh", side_effect=RuntimeError("上传失败")) as gh:
-            with self.assertRaises(RuntimeError):
-                MODULE.publish("owner/repo", "nightly", 42)
-        self.assertEqual(gh.call_count, 1)
-        self.assertEqual(gh.call_args.args[:2], ("release", "upload"))
-        self.assertEqual(api.call_count, 1)
-
-    def test_cleanup_keeps_published_release(self):
-        with patch.object(MODULE, "api", return_value={"draft": False}) as api:
-            MODULE.cleanup("owner/repo", "nightly", 42)
-        api.assert_called_once_with("owner/repo", "releases/42")
-
-    def test_cleanup_deletes_only_current_draft(self):
-        with patch.object(MODULE, "api", return_value=self.draft) as api:
-            MODULE.cleanup("owner/repo", "nightly", 42)
-        self.assertEqual(api.call_args.args, ("owner/repo", "releases/42", "DELETE"))
-        with patch.object(MODULE, "api", return_value={**self.draft, "tag_name": "build-nightly-123-1"}) as api:
-            with self.assertRaises(RuntimeError):
-                MODULE.cleanup("owner/repo", "nightly", 42)
-        self.assertEqual(api.call_count, 1)
-
-    def test_published_stable_version_cannot_be_overwritten(self):
-        draft = {**self.draft, "tag_name": "build-stable-123-2"}
-        with patch.object(MODULE, "api", return_value=draft), \
-             patch.object(MODULE, "find_release", return_value={"id": 7}), \
-             patch.object(MODULE, "generate_manifest") as generate:
-            with self.assertRaises(RuntimeError):
-                MODULE.publish("owner/repo", "stable", 42)
-        generate.assert_not_called()
-
-    def test_stable_version_is_latest_and_alias_cannot_replace_it(self):
-        draft = {**self.draft, "tag_name": "build-stable-123-2"}
-        with patch.dict(os.environ, RELEASE_VERSION="0.1.31"), \
-             patch.object(MODULE, "api", return_value=draft) as api, \
-             patch.object(MODULE, "find_release", return_value=None), \
-             patch.object(MODULE, "generate_manifest", return_value=Path("latest.json")), \
-             patch.object(MODULE, "gh") as gh:
-            MODULE.publish("owner/repo", "stable", 42)
-        self.assertEqual(api.call_args.args[3], {
-            "tag_name": "v0.1.31", "draft": False, "make_latest": "true",
+        self.assertEqual(set(uploaded), {
+            f"LiveType_{version}_darwin_aarch64.app.tar.gz",
+            f"LiveType_{version}_darwin_aarch64.app.tar.gz.sig",
+            f"LiveType_{version}_darwin_aarch64.dmg",
+            "latest.json",
         })
-        alias = gh.call_args.args
-        self.assertEqual(alias[:3], ("release", "create", "stable"))
-        self.assertIn("--latest=false", alias)
-        self.assertEqual(alias[alias.index("--target") + 1], "b" * 40)
+        self.assertEqual(uploaded[f"LiveType_{version}_darwin_aarch64.dmg"], b"dmg-bytes")
+        manifest = json.loads(uploaded["latest.json"].decode("utf-8"))
+        self.assertEqual(manifest["source_commit_sha"], "a" * 40)
+        self.assertEqual([c[:2] for c in api_calls], [("POST", "releases"), ("PATCH", "releases/42")])
+        self.assertEqual(api_calls[-1][2]["tag_name"], "nightly")
+        self.assertEqual(api_calls[-1][2]["make_latest"], "false")
+        self.assertIn("极速构建", api_calls[-1][2]["body"])
 
-    def test_verify_only_validates_existing_stable_without_public_writes(self):
-        draft = {**self.draft, "tag_name": "build-stable-123-2"}
-        with patch.object(MODULE, "api", return_value=draft) as api, \
-             patch.object(MODULE, "find_release", return_value={"id": 7}), \
-             patch.object(MODULE, "generate_manifest", return_value=Path("latest.json")) as generate, \
-             patch.object(MODULE, "gh") as gh:
-            MODULE.publish("owner/repo", "stable", 42, verify_only=True)
-        generate.assert_called_once()
-        api.assert_called_once_with("owner/repo", "releases/42")
-        self.assertEqual(gh.call_count, 1)
-        self.assertEqual(gh.call_args.args[:3], ("release", "upload", draft["tag_name"]))
+    def test_publish_stable_verify_only_cleans_draft_and_preserves_public(self):
+        version = "2.2.0"
+        write_project_files(self.root, version)
+        paths = write_bundle_artifacts(self.root, version)
+        draft = {"id": 88, "draft": True, "tag_name": "build-stable-123-2"}
+        api_calls = []
 
-    def test_parallel_release_notes_are_published_with_the_validated_draft(self):
-        draft = {**self.draft, "tag_name": "build-stable-123-2"}
-        with patch.dict(os.environ, RELEASE_BODY="## Changelog\n\n完整更新说明"), \
-             patch.object(MODULE, "api", return_value=draft) as api, \
+        def fake_api(repo, path, method="GET", payload=None):
+            api_calls.append((method, path))
+            return draft
+
+        with patch.dict(os.environ, RELEASE_VERSION=version, TAURI_ARTIFACT_PATHS=json.dumps(paths)), \
+             patch.object(MODULE, "find_release", return_value={"id": 1}), \
+             patch.object(MODULE, "api", side_effect=fake_api), \
+             patch.object(MODULE, "gh") as mock_gh:
+            MODULE.publish("Voice-Wise/release", "stable", verify_only=True)
+
+        self.assertEqual(api_calls, [("POST", "releases"), ("DELETE", "releases/88")])
+        self.assertEqual(mock_gh.call_count, 4)
+
+    def test_upload_failure_deletes_draft_and_keeps_public_release(self):
+        version = "2.2.0"
+        write_project_files(self.root, version)
+        paths = write_bundle_artifacts(self.root, version)
+        draft = {"id": 99, "draft": True, "tag_name": "build-stable-123-2"}
+        api_calls = []
+
+        def fake_api(repo, path, method="GET", payload=None):
+            api_calls.append((method, path))
+            return draft
+
+        with patch.dict(os.environ, RELEASE_VERSION=version, TAURI_ARTIFACT_PATHS=json.dumps(paths)), \
              patch.object(MODULE, "find_release", return_value=None), \
-             patch.object(MODULE, "generate_manifest", return_value=Path("latest.json")), \
-             patch.object(MODULE, "gh"):
-            MODULE.publish("owner/repo", "stable", 42)
-        self.assertEqual(api.call_args.args[3]["body"], "## Changelog\n\n完整更新说明")
-        self.assertFalse(api.call_args.args[3]["draft"])
-
-    def test_verify_only_still_rejects_invalid_manifest(self):
-        with patch.object(MODULE, "api", return_value=self.draft) as api, \
-             patch.object(MODULE, "find_release", return_value={"id": 7}), \
-             patch.object(MODULE, "generate_manifest", side_effect=RuntimeError("缺少签名")), \
-             patch.object(MODULE, "gh") as gh:
-            with self.assertRaisesRegex(RuntimeError, "签名"):
-                MODULE.publish("owner/repo", "nightly", 42, verify_only=True)
-        api.assert_called_once_with("owner/repo", "releases/42")
-        gh.assert_not_called()
-
-    def test_upload_keeps_signed_bytes_and_existing_asset_names(self):
-        platform, arch = "darwin", "aarch64"
-        files = ["LiveType.app.tar.gz", "LiveType.app.tar.gz.sig", "LiveType.dmg"]
-        with tempfile.TemporaryDirectory() as directory:
-            paths = [Path(directory) / name for name in files]
-            for path in paths:
-                path.write_bytes(b"signed-bundle-bytes")
-            def upload(*args):
-                uploaded = Path(args[3])
-                self.assertEqual(uploaded.read_bytes(), b"signed-bundle-bytes")
-                self.assertEqual(args[:3], ("release", "upload", self.draft["tag_name"]))
-                self.assertTrue(uploaded.name.startswith(f"LiveType_{os.environ['RELEASE_VERSION']}_{platform}_{arch}."))
-            config = {"productName": "LiveType", "version": os.environ["RELEASE_VERSION"]}
-            with patch.dict(os.environ, BUILD_PLATFORM=platform, BUILD_ARCH=arch,
-                            TAURI_ARTIFACT_PATHS=json.dumps([str(p) for p in paths])), \
-                 patch.object(MODULE, "api", return_value=self.draft), \
-                 patch.object(Path, "read_text", return_value=json.dumps(config)), \
-                 patch.object(MODULE, "gh", side_effect=upload) as gh:
-                MODULE.upload("owner/repo", "nightly", 42)
-            self.assertEqual(gh.call_count, len(files))
-            self.assertTrue(all(path.read_bytes() == b"signed-bundle-bytes" for path in paths))
-
-    def test_upload_retries_the_api_and_transfer_without_running_a_build(self):
-        error = subprocess.CalledProcessError(1, "gh", stderr="Connect Timeout Error")
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "LiveType.dmg"
-            path.write_bytes(b"signed")
-            config = {"productName": "LiveType", "version": os.environ["RELEASE_VERSION"]}
-            with patch.dict(os.environ, BUILD_PLATFORM="darwin", BUILD_ARCH="aarch64",
-                            TAURI_ARTIFACT_PATHS=json.dumps([str(path)])), \
-                 patch.object(MODULE, "api", side_effect=[error, self.draft]) as api, \
-                 patch.object(Path, "read_text", return_value=json.dumps(config)), \
-                 patch.object(MODULE, "gh", side_effect=[error, None]) as gh, \
-                 patch.object(MODULE.time, "sleep"):
-                MODULE.upload("owner/repo", "nightly", 42)
-            self.assertEqual(api.call_count, 2)
-            self.assertEqual(gh.call_count, 2)
-            self.assertTrue(all(call.args[:2] == ("release", "upload") for call in gh.call_args_list))
-
-    def test_upload_refuses_another_runs_draft_and_exhausted_retries(self):
-        with patch.object(MODULE, "api", return_value={**self.draft, "tag_name": "build-nightly-999-1"}), \
-             patch.object(MODULE, "gh") as gh:
-            with self.assertRaisesRegex(RuntimeError, "草稿"):
-                MODULE.upload("owner/repo", "nightly", 42)
-        gh.assert_not_called()
-        with patch.object(MODULE, "api", side_effect=subprocess.CalledProcessError(1, "gh")) as api, \
+             patch.object(MODULE, "api", side_effect=fake_api), \
+             patch.object(MODULE, "gh", side_effect=subprocess.CalledProcessError(1, "gh", stderr="timeout")), \
              patch.object(MODULE.time, "sleep"):
             with self.assertRaises(subprocess.CalledProcessError):
-                MODULE.upload("owner/repo", "nightly", 42)
-        self.assertEqual(api.call_count, 3)
+                MODULE.publish("Voice-Wise/release", "stable")
 
-    def test_lookup_does_not_ignore_permission_or_network_errors(self):
-        for status in (403, 500, 404):
-            with self.subTest(status=status), patch.object(MODULE, "api", side_effect=
-                    subprocess.CalledProcessError(1, "gh", stderr=f"HTTP {status}")):
+        self.assertEqual(api_calls, [("POST", "releases"), ("DELETE", "releases/99")])
+
+    def test_find_release_propagates_non_404_errors(self):
+        for status in (404, 403, 500):
+            with self.subTest(status=status), patch.object(
+                MODULE, "api", side_effect=subprocess.CalledProcessError(1, "gh", stderr=f"HTTP {status}")
+            ):
                 if status == 404:
-                    self.assertIsNone(MODULE.find_release("owner/repo", "nightly"))
+                    self.assertIsNone(MODULE.find_release("Voice-Wise/release", "nightly"))
                 else:
                     with self.assertRaises(subprocess.CalledProcessError):
-                        MODULE.find_release("owner/repo", "nightly")
-
-    def test_manifest_requires_enabled_platforms_and_exact_source(self):
-        manifest = {
-            "version": os.environ["RELEASE_VERSION"], "source_commit_sha": "a" * 40,
-            "platforms": {"darwin-aarch64": {}},
-            "installers": {"platform_installers": {"darwin-aarch64": {}}},
-        }
-        with tempfile.TemporaryDirectory() as directory, patch.object(MODULE.subprocess, "run"):
-            path = Path(directory) / "latest.json"
-            path.write_text(json.dumps(manifest))
-            args = ("owner/repo", 42, "nightly", manifest["version"], "nightly", Path(directory))
-            self.assertEqual(MODULE.generate_manifest(*args), path)
-            missing_platform = {**manifest, "platforms": {}}
-            path.write_text(json.dumps(missing_platform))
-            with self.assertRaisesRegex(RuntimeError, "平台"):
-                MODULE.generate_manifest(*args)
-            manifest["source_commit_sha"] = "c" * 40
-            path.write_text(json.dumps(manifest))
-            with self.assertRaisesRegex(RuntimeError, "SHA"):
-                MODULE.generate_manifest(*args)
+                        MODULE.find_release("Voice-Wise/release", "nightly")
 
 
 if __name__ == "__main__":

@@ -110,9 +110,13 @@ class ReleaseNotesTests(unittest.TestCase):
 
     def test_actions_outputs_and_summary_preserve_multiline_unicode(self):
         with tempfile.TemporaryDirectory() as directory:
-            output, summary = [Path(directory) / name for name in ("output", "summary")]
+            output, summary, notes_file = [Path(directory) / name for name in ("output", "summary", "notes.md")]
             notes = MODULE.render_notes(sample_notes())
-            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}):
+            with patch.dict(os.environ, {
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "NOTES_OUTPUT_FILE": str(notes_file),
+            }):
                 MODULE.write_outputs(notes, True)
             lines = output.read_text(encoding="utf-8").splitlines()
             delimiter = lines[0].split("<<", 1)[1]
@@ -120,6 +124,7 @@ class ReleaseNotesTests(unittest.TestCase):
             self.assertEqual("\n".join(lines[1:end]).rstrip(), notes.rstrip())
             self.assertEqual(lines[end + 1], "generated=true")
             self.assertEqual(summary.read_text(encoding="utf-8"), notes)
+            self.assertEqual(notes_file.read_text(encoding="utf-8"), notes)
 
 
 class CommitRangeTests(unittest.TestCase):

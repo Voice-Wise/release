@@ -1,0 +1,181 @@
+name: Publish macOS Release
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      version:
+        required: false
+        default: ""
+        type: string
+      verify_only:
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  publish:
+    name: Build, Verify & Publish (${{ inputs.channel }})
+    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'voicewise-m4' }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      CARGO_BUILD_JOBS: "8"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.channel == 'stable' && 'thin' || 'false' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - name: Checkout private source code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Voice-Wise/VoiceWise
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Checkout release scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Voice-Wise/release
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Configure self-hosted M4 toolchain and target cache
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${VOICEWISE_RUNNER_ROOT:?缺少本机 runner 根目录}"
+          cache_dir="$VOICEWISE_RUNNER_ROOT/cache/cargo-target"
+          mkdir -p "$cache_dir"
+          rm -rf src-tauri/target
+          echo "CARGO_TARGET_DIR=$cache_dir" >> "$GITHUB_ENV"
+          bun --version
+          rustup run stable rustc --version
+          rustup run stable cargo --version
+          rustup target list --toolchain stable --installed | grep -Fx 'aarch64-apple-darwin'
+          echo 'RUSTUP_TOOLCHAIN=stable' >> "$GITHUB_ENV"
+
+      - name: Setup Bun (hosted fallback)
+        if: ${{ runner.environment != 'self-hosted' }}
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.3.2"
+
+      - name: Setup Rust (hosted fallback)
+        if: ${{ runner.environment != 'self-hosted' }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Prepare version metadata
+        shell: bash
+        env:
+          BUILD_REF: ${{ inputs.ref }}
+          EXPECTED_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERIFY_ONLY: ${{ inputs.verify_only }}
+        run: python3 .release-tools/scripts/release-publication.py prepare --channel "${{ inputs.channel }}"
+
+      - name: Install frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run test gates and generate release notes in parallel
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY || vars.DEEPSEEK_API_KEY }}
+          NOTES_OUTPUT_FILE: ${{ runner.temp }}/release-notes.md
+          VOICEWISE_TEST_AUTH_JSON: ${{ secrets.VOICEWISE_TEST_AUTH_JSON }}
+        run: |
+          set -euo pipefail
+          RELEASE_CHANNEL="$CHANNEL" SOURCE_REF="$SOURCE_COMMIT_SHA" \
+            python3 .release-tools/scripts/generate-release-notes.py > "$RUNNER_TEMP/release-notes.log" 2>&1 &
+          notes_pid=$!
+
+          bun run test:fe
+          bun scripts/test-rust.mjs
+          bun scripts/test-functional.mjs
+          if [[ "$CHANNEL" == "stable" ]]; then
+            bun scripts/test-functional-cloud.mjs
+          fi
+
+          wait "$notes_pid" || { cat "$RUNNER_TEMP/release-notes.log" >&2; exit 1; }
+          cat "$RUNNER_TEMP/release-notes.log"
+
+      - name: Patch nightly version files
+        if: ${{ inputs.channel == 'nightly' }}
+        shell: bash
+        run: python3 .release-tools/scripts/release-publication.py patch-version --channel nightly
+
+      - name: Import Apple code signing certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        shell: bash
+        run: python3 .release-tools/scripts/runner/apple-signing.py prepare
+
+      - name: Build, sign and notarize macOS bundles
+        id: build-macos
+        uses: tauri-apps/tauri-action@v0.6.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tauriScript: "bun run tauri"
+          includeUpdaterJson: false
+          args: --target aarch64-apple-darwin
+
+      - name: Publish release assets and upload Sentry sourcemaps in parallel
+        shell: bash
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_BODY_FILE: ${{ runner.temp }}/release-notes.md
+          RELEASE_VERIFY_ONLY: ${{ inputs.verify_only }}
+          TAURI_ARTIFACT_PATHS: ${{ steps.build-macos.outputs.artifactPaths }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_SOURCEMAP_DIR: dist
+        run: |
+          set -euo pipefail
+          sentry_pid=""
+          if [[ "$RELEASE_VERIFY_ONLY" != "true" ]]; then
+            bash .release-tools/scripts/upload-sentry-release-assets.sh > "$RUNNER_TEMP/sentry.log" 2>&1 &
+            sentry_pid=$!
+          fi
+
+          publish_rc=0
+          python3 .release-tools/scripts/release-publication.py publish --channel "$CHANNEL" || publish_rc=$?
+
+          sentry_rc=0
+          if [[ -n "$sentry_pid" ]]; then
+            wait "$sentry_pid" || sentry_rc=$?
+            cat "$RUNNER_TEMP/sentry.log"
+          fi
+
+          if [[ "$publish_rc" -ne 0 || "$sentry_rc" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Clean up Apple signing materials
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [[ -f .release-tools/scripts/runner/apple-signing.py ]]; then
+            python3 .release-tools/scripts/runner/apple-signing.py cleanup
+          fi
