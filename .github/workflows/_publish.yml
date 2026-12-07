@@ -60,6 +60,16 @@ jobs:
           mkdir -p "$cache_dir"
           rm -rf src-tauri/target
           echo "CARGO_TARGET_DIR=$cache_dir" >> "$GITHUB_ENV"
+          if ! command -v node >/dev/null 2>&1; then
+            for candidate in "$HOME/.local/share/fnm/aliases/default/bin" "/opt/homebrew/bin" "/usr/local/bin"; do
+              if [[ -x "$candidate/node" ]]; then
+                echo "$candidate" >> "$GITHUB_PATH"
+                export PATH="$candidate:$PATH"
+                break
+              fi
+            done
+          fi
+          node --version
           bun --version
           rustup run stable rustc --version
           rustup run stable cargo --version
