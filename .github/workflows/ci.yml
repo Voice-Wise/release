@@ -15,11 +15,6 @@ on:
         required: false
         default: "master"
         type: string
-      skip_windows:
-        description: "Skip Windows CI jobs"
-        required: false
-        default: false
-        type: boolean
 
 # Dispatch github.ref points at release/main; group by the SOURCE branch instead.
 # Unknown source branches and main/master must never cancel another commit.
@@ -38,133 +33,53 @@ jobs:
       PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
 
   ci:
-    name: Run CI (macOS) / ${{ matrix.suite }}
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [rust, functional]
+    name: Run CI (macOS ARM64)
+    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'voicewise-m4' }}
+    timeout-minutes: 30
     # Test symbols are unnecessary; debug assertions and release profiles remain enabled.
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - name: Checkout private source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: Voice-Wise/VoiceWise
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           ref: ${{ github.event.client_payload.sha || inputs.sha }}
 
-      - name: Enable git long paths (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        run: git config --system core.longpaths true
+      - name: Checkout release support scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Voice-Wise/release
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          persist-credentials: false
 
-      - name: "Optimize I/O for Windows"
-        if: ${{ runner.os == 'Windows' }}
-        shell: pwsh
+      - name: Prepare persistent local build cache
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: bash
+        run: bash .release-tools/scripts/runner/prepare-build-cache.sh
+
+      - name: Validate preinstalled build tools
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: bash
         run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
+          set -euo pipefail
+          node --version
+          rustup run stable rustc --version
+          rustup run stable cargo --version
+          echo 'RUSTUP_TOOLCHAIN=stable' >> "$GITHUB_ENV"
 
       - name: Setup Rust (stable)
+        if: ${{ runner.environment != 'self-hosted' }}
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
         with:
-          shared-key: tests-${{ runner.os }}
-          cache-on-failure: true
-          save-if: ${{ matrix.suite == 'rust' }}
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-            CARGO_PROFILE_DEV_DEBUG
-            CARGO_PROFILE_TEST_DEBUG
+          targets: aarch64-apple-darwin
 
       - name: Run Rust tests
-        if: matrix.suite == 'rust'
         run: node scripts/test-rust.mjs
 
       - name: Run functional tests
-        if: matrix.suite == 'functional'
         run: node scripts/test-functional.mjs
-
-  ci-windows:
-    name: Run CI (Windows) / ${{ matrix.suite }}
-    if: ${{ !contains(fromJSON('["true","1","yes"]'), format('{0}', github.event.client_payload.skip_windows || inputs.skip_windows || false)) }}
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [rust, functional]
-    # Test symbols are unnecessary; debug assertions and release profiles remain enabled.
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - name: Checkout private source code
-        uses: actions/checkout@v4
-        with:
-          repository: Voice-Wise/VoiceWise
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.client_payload.sha || inputs.sha }}
-
-      - name: Enable git long paths (Windows)
-        run: git config --system core.longpaths true
-
-      - name: "Optimize I/O for Windows"
-        shell: pwsh
-        run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
-
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
-        with:
-          shared-key: tests-${{ runner.os }}
-          cache-on-failure: true
-          save-if: ${{ matrix.suite == 'rust' }}
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-            CARGO_PROFILE_DEV_DEBUG
-            CARGO_PROFILE_TEST_DEBUG
-
-      - name: Run Rust tests
-        if: matrix.suite == 'rust'
-        run: node scripts/test-rust.mjs
-
-      - name: Run functional tests
-        if: matrix.suite == 'functional'
-        # Windows main-thread stack must match the already-required cloud suite.
-        # This changes only the functional binary link, not dependency compilation.
-        shell: pwsh
-        run: |
-          cargo rustc --manifest-path src-tauri/Cargo.toml --features functional-tests --bin functional_suite --locked -- -C link-arg=/STACK:16777216
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:CARGO_TARGET_DIR/debug/functional_suite.exe" local
-          exit $LASTEXITCODE

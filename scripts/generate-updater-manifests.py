@@ -1,4 +1,4 @@
-"""从构建草稿或公开 Release 生成 Apple Silicon / Windows 更新清单。"""
+"""从构建草稿或公开 Release 生成 Apple Silicon（darwin-aarch64）更新清单。"""
 
 import argparse
 import json
@@ -165,7 +165,7 @@ def main() -> int:
         default="",
         help=(
             "Comma-separated list of os_target-arch pairs to include "
-            "(e.g. 'darwin-aarch64,windows-x86_64'). If omitted, all platforms are included."
+            "(e.g. 'darwin-aarch64'). If omitted, all supported platforms are included."
         ),
     )
     parser.add_argument(
@@ -242,14 +242,6 @@ def main() -> int:
             "arch_aliases": ["aarch64", "arm64"],
             "extensions": [".app.tar.gz", ".tar.gz"],
             "installer_extensions": [".dmg"],
-        },
-        {
-            "os_target": "windows",
-            "arch_canonical": "x86_64",
-            "platform_aliases": ["windows"],
-            "arch_aliases": ["x86_64", "x64"],
-            "extensions": [".exe"],
-            "installer_extensions": [".exe"],
         },
     ]
 

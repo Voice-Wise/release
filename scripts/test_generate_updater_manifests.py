@@ -58,7 +58,7 @@ class SourceCommitShaTests(unittest.TestCase):
                 },
             ],
         }
-        # 旧 Intel 资产即使存在也不能进入新清单；Windows x64 仍保留。
+        # 旧 Intel 与已停更 Windows 资产即使存在也不能进入新清单，仅保留 Apple Silicon。
         for platform, arch, extension in [("darwin", "x86_64", ".app.tar.gz"), ("windows", "x64", ".exe")]:
             name = f"LiveType_{version}_{platform}_{arch}{extension}"
             release["assets"] += [
@@ -104,8 +104,8 @@ class SourceCommitShaTests(unittest.TestCase):
 
         self.assertEqual(manifest["source_commit_sha"], source_commit_sha)
         self.assertEqual(manifest["version"], version)
-        self.assertEqual(set(manifest["platforms"]), {"darwin-aarch64", "windows-x86_64"})
-        self.assertEqual(set(manifest["installers"]["platform_installers"]), {"darwin-aarch64", "windows-x86_64"})
+        self.assertEqual(set(manifest["platforms"]), {"darwin-aarch64"})
+        self.assertEqual(set(manifest["installers"]["platform_installers"]), {"darwin-aarch64"})
         if draft:
             self.assertEqual(get_release.call_args.args[0], "https://api.github.com/repos/Voice-Wise/release/releases/42")
             self.assertEqual(manifest["platforms"]["darwin-aarch64"]["url"],

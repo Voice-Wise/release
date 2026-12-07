@@ -10,16 +10,11 @@ on:
         required: true
         type: string
       version:
-        description: "Version to release (e.g., 0.1.0)"
+        description: "Version to release (e.g., 2.2.0)"
         required: true
         type: string
       verify_only:
         description: "Validate all assets and manifests in a private draft without publishing"
-        required: false
-        default: false
-        type: boolean
-      skip_windows:
-        description: "Skip Windows jobs and packaging"
         required: false
         default: false
         type: boolean
@@ -33,7 +28,6 @@ jobs:
     outputs:
       version: ${{ steps.params.outputs.version }}
       ref: ${{ steps.params.outputs.ref }}
-      skip_windows: ${{ steps.params.outputs.skip_windows }}
     steps:
       - name: Get build parameters
         id: params
@@ -42,22 +36,10 @@ jobs:
           if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
             echo "ref=${{ github.event.client_payload.ref }}" >> "$GITHUB_OUTPUT"
             echo "version=${{ github.event.client_payload.version }}" >> "$GITHUB_OUTPUT"
-            skip_windows='${{ github.event.client_payload.skip_windows }}'
           else
             echo "ref=${{ github.event.inputs.ref }}" >> "$GITHUB_OUTPUT"
             echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
-            skip_windows='${{ inputs.skip_windows }}'
           fi
-
-          skip_windows="$(printf '%s' "${skip_windows:-false}" | tr '[:upper:]' '[:lower:]')"
-          case "${skip_windows}" in
-            true|1|yes)
-              echo "skip_windows=true" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "skip_windows=false" >> "$GITHUB_OUTPUT"
-              ;;
-          esac
 
       - name: Checkout private source code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -103,7 +85,6 @@ jobs:
         env:
           BUILD_REF: ${{ steps.params.outputs.ref }}
 
-
   changelog:
     name: Generate Release Notes
     needs: [prepare]
@@ -123,16 +104,14 @@ jobs:
       PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
 
   test:
-    name: Test (macOS ARM64) / ${{ matrix.suite }}
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [rust, functional]
+    name: Test & Cloud Regression (macOS ARM64)
+    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'voicewise-m4' }}
+    timeout-minutes: 30
     # Test symbols are unnecessary; debug assertions and release profiles remain enabled.
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      VOICEWISE_TEST_AUTH_JSON: ${{ secrets.VOICEWISE_TEST_AUTH_JSON }}
     steps:
       - name: Checkout private source code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -141,240 +120,44 @@ jobs:
           token: ${{ secrets.PRIVATE_REPO_TOKEN }}
           ref: ${{ github.event.client_payload.ref || inputs.ref }}
 
-      - name: Enable git long paths (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        run: git config --system core.longpaths true
+      - name: Checkout release support scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Voice-Wise/release
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: scripts
+          persist-credentials: false
 
-      - name: "Optimize I/O for Windows"
-        if: ${{ runner.os == 'Windows' }}
-        shell: pwsh
+      - name: Prepare persistent local build cache
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: bash
+        run: bash .release-tools/scripts/runner/prepare-build-cache.sh
+
+      - name: Validate preinstalled build tools
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: bash
         run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
+          set -euo pipefail
+          node --version
+          rustup run stable rustc --version
+          rustup run stable cargo --version
+          echo 'RUSTUP_TOOLCHAIN=stable' >> "$GITHUB_ENV"
 
       - name: Setup Rust (stable)
+        if: ${{ runner.environment != 'self-hosted' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
 
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
-        with:
-          shared-key: tests-${{ runner.os }}
-          cache-on-failure: true
-          save-if: ${{ matrix.suite == 'rust' }}
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-            CARGO_PROFILE_DEV_DEBUG
-            CARGO_PROFILE_TEST_DEBUG
-
       - name: Run Rust tests
-        if: matrix.suite == 'rust'
         run: node scripts/test-rust.mjs
 
       - name: Run functional tests (no API key)
-        if: matrix.suite == 'functional'
         run: node scripts/test-functional.mjs
-
-  test-windows:
-    name: Test (Windows (x86_64)) / ${{ matrix.suite }}
-    if: ${{ !contains(fromJSON('["true","1","yes"]'), format('{0}', github.event.client_payload.skip_windows || inputs.skip_windows || false)) }}
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [rust, functional]
-    # Test symbols are unnecessary; debug assertions and release profiles remain enabled.
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - name: Checkout private source code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: Voice-Wise/VoiceWise
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.client_payload.ref || inputs.ref }}
-
-      - name: Enable git long paths (Windows)
-        run: git config --system core.longpaths true
-
-      - name: "Optimize I/O for Windows"
-        shell: pwsh
-        run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
-
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
-        with:
-          shared-key: tests-${{ runner.os }}
-          cache-on-failure: true
-          save-if: ${{ matrix.suite == 'rust' }}
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-            CARGO_PROFILE_DEV_DEBUG
-            CARGO_PROFILE_TEST_DEBUG
-
-      - name: Run Rust tests
-        if: matrix.suite == 'rust'
-        run: node scripts/test-rust.mjs
-
-      - name: Run functional tests (no API key)
-        if: matrix.suite == 'functional'
-        shell: pwsh
-        run: |
-          cargo rustc --manifest-path src-tauri/Cargo.toml --features functional-tests --bin functional_suite --locked -- -C link-arg=/STACK:16777216
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:CARGO_TARGET_DIR/debug/functional_suite.exe" local
-          exit $LASTEXITCODE
-
-  cloud-regression:
-    name: Cloud Regression (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS
-            os: macos-latest
-
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      VOICEWISE_TEST_AUTH_JSON: ${{ secrets.VOICEWISE_TEST_AUTH_JSON }}
-
-    steps:
-      - name: Checkout private source code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: Voice-Wise/VoiceWise
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.client_payload.ref || inputs.ref }}
-
-      - name: Enable git long paths (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        run: git config --system core.longpaths true
-
-      - name: "Optimize I/O for Windows"
-        if: ${{ runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
-
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
-        with:
-          shared-key: tests-${{ runner.os }}
-          cache-on-failure: true
-          save-if: false
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-            CARGO_PROFILE_DEV_DEBUG
-            CARGO_PROFILE_TEST_DEBUG
 
       - name: Run cloud functional tests (API key)
         run: node scripts/test-functional-cloud.mjs
-
-  cloud-regression-windows:
-    name: Cloud Regression (Windows)
-    if: ${{ !contains(fromJSON('["true","1","yes"]'), format('{0}', github.event.client_payload.skip_windows || inputs.skip_windows || false)) }}
-    runs-on: windows-latest
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      VOICEWISE_TEST_AUTH_JSON: ${{ secrets.VOICEWISE_TEST_AUTH_JSON }}
-    steps:
-      - name: Checkout private source code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: Voice-Wise/VoiceWise
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ github.event.client_payload.ref || inputs.ref }}
-
-      - name: Enable git long paths (Windows)
-        run: git config --system core.longpaths true
-
-      - name: "Optimize I/O for Windows"
-        shell: pwsh
-        run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
-
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
-        with:
-          shared-key: tests-${{ runner.os }}
-          cache-on-failure: true
-          save-if: false
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-            CARGO_PROFILE_DEV_DEBUG
-            CARGO_PROFILE_TEST_DEBUG
-
-      - name: Run cloud functional tests (API key)
-        shell: pwsh
-        run: |
-          cargo rustc --manifest-path src-tauri/Cargo.toml --features functional-tests --bin functional_suite --locked -- -C link-arg=/STACK:16777216
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:CARGO_TARGET_DIR/debug/functional_suite.exe" cloud
-          exit $LASTEXITCODE
 
   create-release:
     name: Create Build Draft
@@ -386,7 +169,6 @@ jobs:
       release_id: ${{ steps.release.outputs.id }}
       version: ${{ needs.prepare.outputs.version }}
       ref: ${{ needs.prepare.outputs.ref }}
-      skip_windows: ${{ needs.prepare.outputs.skip_windows }}
     steps:
       - name: Checkout release repo
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -399,9 +181,9 @@ jobs:
         run: python3 scripts/release-publication.py create --channel stable
 
   package:
-    name: Package (${{ matrix.name }})
+    name: Package (macOS (aarch64))
     needs: [create-release]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'voicewise-m4' }}
     timeout-minutes: 45
     permissions:
       contents: write
@@ -410,15 +192,6 @@ jobs:
       SENTRY_DIST: stable-${{ github.run_number }}-${{ github.run_attempt }}
       VITE_SENTRY_RELEASE: voicewise@${{ needs.create-release.outputs.version }}
       VITE_SENTRY_DIST: stable-${{ github.run_number }}-${{ github.run_attempt }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS (aarch64)
-            os: ${{ vars.MACOS_BUILD_RUNNER || 'macos-latest' }}
-            target: aarch64-apple-darwin
-            tauri_args: --target aarch64-apple-darwin
-
     steps:
       - name: Checkout private source code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -441,40 +214,11 @@ jobs:
         shell: bash
         run: bash .release-tools/scripts/runner/prepare-build-cache.sh
 
-      - name: Enable git long paths (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        run: git config --system core.longpaths true
-
-      - name: "Optimize I/O for Windows"
-        if: ${{ runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
-
       - name: Setup Bun
         if: ${{ runner.environment != 'self-hosted' }}
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2 (Node 24, direct GitHub downloads)
         with:
           bun-version: "1.3.2"
-
-      - name: Cache Bun
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.bun/install/cache
-            ${{ runner.temp }}/_bun-cache
-          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-bun-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -482,48 +226,21 @@ jobs:
       - name: Validate preinstalled build tools
         if: ${{ runner.environment == 'self-hosted' }}
         shell: bash
-        env:
-          BUILD_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           test "$(bun --version)" = '1.3.2'
           rustup run stable rustc --version
           rustup run stable cargo --version
-          rustup target list --toolchain stable --installed | grep -Fx "$BUILD_TARGET"
+          rustup target list --toolchain stable --installed | grep -Fx 'aarch64-apple-darwin'
           echo 'RUSTUP_TOOLCHAIN=stable' >> "$GITHUB_ENV"
 
       - name: Setup Rust (stable)
         if: ${{ runner.environment != 'self-hosted' }}
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Cargo
-        if: ${{ runner.environment != 'self-hosted' }}
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
-        with:
-          shared-key: package-${{ runner.os }}-${{ matrix.target }}
-          cache-on-failure: true
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-
-      - name: Install NSIS (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          choco install nsis -y --no-progress
-          if (Test-Path 'C:\Program Files (x86)\NSIS') {
-            'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          } elseif (Test-Path 'C:\Program Files\NSIS') {
-            'C:\Program Files\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
+          targets: aarch64-apple-darwin
 
       - name: Import Apple code signing cert (temporary keychain)
-        if: ${{ runner.os == 'macOS' }}
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -532,7 +249,6 @@ jobs:
 
       - name: Build signed bundles (macOS)
         id: build-macos
-        if: ${{ runner.os == 'macOS' }}
         uses: tauri-apps/tauri-action@v0.6.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -545,20 +261,7 @@ jobs:
         with:
           tauriScript: "bun run tauri"
           includeUpdaterJson: false
-          args: ${{ matrix.tauri_args }}
-
-      - name: Build signed bundles (Windows)
-        id: build-windows
-        if: ${{ runner.os == 'Windows' }}
-        uses: tauri-apps/tauri-action@v0.6.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tauriScript: "bun run tauri"
-          includeUpdaterJson: false
-          args: ${{ matrix.tauri_args }}
+          args: --target aarch64-apple-darwin
 
       - name: Upload completed build assets
         shell: bash
@@ -567,18 +270,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
-          TAURI_ARTIFACT_PATHS: ${{ steps.build-macos.outputs.artifactPaths || steps.build-windows.outputs.artifactPaths }}
-          BUILD_PLATFORM: ${{ runner.os == 'macOS' && 'darwin' || 'windows' }}
-          BUILD_ARCH: ${{ matrix.target == 'aarch64-apple-darwin' && 'aarch64' || 'x64' }}
+          TAURI_ARTIFACT_PATHS: ${{ steps.build-macos.outputs.artifactPaths }}
+          BUILD_PLATFORM: darwin
+          BUILD_ARCH: aarch64
         run: python3 .release-tools/scripts/release-publication.py upload --channel stable
 
       - name: Collect debug symbols (macOS)
-        if: ${{ runner.os == 'macOS' }}
         shell: bash
         run: |
           set -euo pipefail
-          OUTPUT_DIR="$RUNNER_TEMP/sentry-debug/${{ matrix.target }}"
-          SEARCH_ROOT="src-tauri/target/${{ matrix.target }}/release"
+          OUTPUT_DIR="$RUNNER_TEMP/sentry-debug/aarch64-apple-darwin"
+          SEARCH_ROOT="src-tauri/target/aarch64-apple-darwin/release"
           mkdir -p "$OUTPUT_DIR"
           touch "$OUTPUT_DIR/.keep"
 
@@ -588,191 +290,27 @@ jobs:
             done < <(find "$SEARCH_ROOT" -type d -name '*.dSYM' -print0)
           fi
 
-      - name: Collect debug symbols (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        shell: pwsh
-        run: |
-          $outputDir = Join-Path $env:RUNNER_TEMP "sentry-debug/${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
-          New-Item -ItemType File -Force -Path (Join-Path $outputDir ".keep") | Out-Null
-
-          $searchRoots = @(
-            "src-tauri/target/${{ matrix.target }}/release",
-            (Join-Path $env:CARGO_TARGET_DIR "${{ matrix.target }}/release")
-          )
-
-          foreach ($root in $searchRoots) {
-            if (Test-Path $root) {
-              Get-ChildItem -Path $root -Filter *.pdb -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Item -Path $_.FullName -Destination $outputDir -Force
-              }
-            }
-          }
-
       - name: Upload source maps and debug symbols to Sentry
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_SOURCEMAP_DIR: ${{ runner.os == 'macOS' && 'dist' || 'sentry-no-sourcemaps' }}
-          SENTRY_REQUIRE_SOURCEMAPS: ${{ runner.os == 'macOS' }}
+          SENTRY_SOURCEMAP_DIR: dist
+          SENTRY_REQUIRE_SOURCEMAPS: "true"
           SENTRY_DEBUG_ROOT: ${{ runner.temp }}/sentry-debug
         run: bash .release-tools/scripts/upload-sentry-release-assets.sh
 
       - name: Clean up Apple signing materials
-        if: ${{ always() && runner.os == 'macOS' }}
+        if: ${{ always() }}
         shell: bash
         run: |
           if [[ -f .release-tools/scripts/runner/apple-signing.py ]]; then
             python3 .release-tools/scripts/runner/apple-signing.py cleanup
           fi
 
-  package-windows:
-    name: Package (Windows (x86_64))
-    needs: [create-release]
-    if: ${{ needs.create-release.outputs.skip_windows != 'true' }}
-    runs-on: windows-latest
-    permissions:
-      contents: write
-    env:
-      SENTRY_RELEASE: voicewise@${{ needs.create-release.outputs.version }}
-      SENTRY_DIST: stable-${{ github.run_number }}-${{ github.run_attempt }}
-      VITE_SENTRY_RELEASE: voicewise@${{ needs.create-release.outputs.version }}
-      VITE_SENTRY_DIST: stable-${{ github.run_number }}-${{ github.run_attempt }}
-    steps:
-      - name: Checkout private source code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: Voice-Wise/VoiceWise
-          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
-          ref: ${{ needs.create-release.outputs.ref }}
-
-      - name: Checkout release support scripts
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          repository: Voice-Wise/release
-          ref: ${{ github.sha }}
-          path: .release-tools
-          sparse-checkout: scripts
-          persist-credentials: false
-
-      - name: Enable git long paths (Windows)
-        run: git config --system core.longpaths true
-
-      - name: "Optimize I/O for Windows"
-        shell: pwsh
-        run: |
-          $cargoHome = Join-Path $env:RUNNER_TEMP "_cargo"
-          $cargoTargetDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/target"
-          $bunCache = Join-Path $env:RUNNER_TEMP "_bun-cache"
-          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
-          New-Item -ItemType Directory -Force -Path $cargoTargetDir | Out-Null
-          New-Item -ItemType Directory -Force -Path $bunCache | Out-Null
-          echo "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-          echo "CARGO_TARGET_DIR=$cargoTargetDir" >> $env:GITHUB_ENV
-          echo "BUN_INSTALL_CACHE_DIR=$bunCache" >> $env:GITHUB_ENV
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2 (Node 24, direct GitHub downloads)
-        with:
-          bun-version: "1.3.2"
-
-      - name: Cache Bun
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.bun/install/cache
-            ${{ runner.temp }}/_bun-cache
-          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-bun-
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2 (Node 24)
-        with:
-          shared-key: package-${{ runner.os }}-x86_64-pc-windows-msvc
-          cache-on-failure: true
-          cache-bin: false
-          workspaces: |
-            src-tauri -> target
-          env-vars: |
-            CARGO_HOME
-            CARGO_TARGET_DIR
-
-      - name: Install NSIS (Windows)
-        shell: pwsh
-        run: |
-          choco install nsis -y --no-progress
-          if (Test-Path 'C:\Program Files (x86)\NSIS') {
-            'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          } elseif (Test-Path 'C:\Program Files\NSIS') {
-            'C:\Program Files\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-
-      - name: Build signed bundles (Windows)
-        id: build-windows
-        uses: tauri-apps/tauri-action@v0.6.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tauriScript: "bun run tauri"
-          includeUpdaterJson: false
-          args: --target x86_64-pc-windows-msvc --bundles nsis
-
-      - name: Upload completed build assets
-        shell: bash
-        env:
-          PYTHONUTF8: "1"
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
-          RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
-          TAURI_ARTIFACT_PATHS: ${{ steps.build-windows.outputs.artifactPaths }}
-          BUILD_PLATFORM: ${{ runner.os == 'macOS' && 'darwin' || 'windows' }}
-          BUILD_ARCH: x64
-        run: python3 .release-tools/scripts/release-publication.py upload --channel stable
-
-      - name: Collect debug symbols (Windows)
-        shell: pwsh
-        run: |
-          $outputDir = Join-Path $env:RUNNER_TEMP "sentry-debug/x86_64-pc-windows-msvc"
-          New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
-          New-Item -ItemType File -Force -Path (Join-Path $outputDir ".keep") | Out-Null
-
-          $searchRoots = @(
-            "src-tauri/target/x86_64-pc-windows-msvc/release",
-            (Join-Path $env:CARGO_TARGET_DIR "x86_64-pc-windows-msvc/release")
-          )
-
-          foreach ($root in $searchRoots) {
-            if (Test-Path $root) {
-              Get-ChildItem -Path $root -Filter *.pdb -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Item -Path $_.FullName -Destination $outputDir -Force
-              }
-            }
-          }
-
-      - name: Upload source maps and debug symbols to Sentry
-        shell: bash
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_SOURCEMAP_DIR: ${{ runner.os == 'macOS' && 'dist' || 'sentry-no-sourcemaps' }}
-          SENTRY_REQUIRE_SOURCEMAPS: ${{ runner.os == 'macOS' }}
-          SENTRY_DEBUG_ROOT: ${{ runner.temp }}/sentry-debug
-        run: bash .release-tools/scripts/upload-sentry-release-assets.sh
-
   publish-manifest:
     name: Publish Validated Release
-    needs: [changelog, create-release, test-frontend, test, test-windows, package, cloud-regression, cloud-regression-windows, package-windows]
-    if: ${{ always() && needs.changelog.result == 'success' && needs.create-release.result == 'success' && needs.test.result == 'success' && needs.test-frontend.result == 'success' && needs.package.result == 'success' && (needs.create-release.outputs.skip_windows == 'true' || needs.test-windows.result == 'success') && needs.cloud-regression.result == 'success' && (needs.create-release.outputs.skip_windows == 'true' || (needs.cloud-regression-windows.result == 'success' && needs.package-windows.result == 'success')) }}
+    needs: [changelog, create-release, test-frontend, test, package]
+    if: ${{ always() && needs.changelog.result == 'success' && needs.create-release.result == 'success' && needs.test.result == 'success' && needs.test-frontend.result == 'success' && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -788,12 +326,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
-          SKIP_WINDOWS: ${{ needs.create-release.outputs.skip_windows }}
         run: python3 scripts/release-publication.py publish --channel stable
 
   cleanup-draft:
     name: Clean Unpublished Draft
-    needs: [create-release, package, publish-manifest, package-windows]
+    needs: [create-release, package, publish-manifest]
     if: ${{ always() && needs.create-release.outputs.release_id != '' }}
     runs-on: ubuntu-latest
     permissions:

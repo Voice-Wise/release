@@ -20,7 +20,7 @@ class PublicationTests(unittest.TestCase):
         self.environment = patch.dict(os.environ, {
             "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2",
             "GITHUB_SHA": "b" * 40, "RELEASE_VERSION": "0.1.29-nightly.1",
-            "SOURCE_COMMIT_SHA": "a" * 40, "SKIP_WINDOWS": "true",
+            "SOURCE_COMMIT_SHA": "a" * 40,
         })
         self.environment.start()
         self.addCleanup(self.environment.stop)
@@ -150,28 +150,26 @@ class PublicationTests(unittest.TestCase):
         gh.assert_not_called()
 
     def test_upload_keeps_signed_bytes_and_existing_asset_names(self):
-        for platform, arch, files in [
-            ("darwin", "aarch64", ["LiveType.app.tar.gz", "LiveType.app.tar.gz.sig", "LiveType.dmg"]),
-            ("windows", "x64", ["LiveType_x64-setup.exe", "LiveType_x64-setup.exe.sig"]),
-        ]:
-            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
-                paths = [Path(directory) / name for name in files]
-                for path in paths:
-                    path.write_bytes(b"signed-bundle-bytes")
-                def upload(*args):
-                    uploaded = Path(args[3])
-                    self.assertEqual(uploaded.read_bytes(), b"signed-bundle-bytes")
-                    self.assertEqual(args[:3], ("release", "upload", self.draft["tag_name"]))
-                    self.assertTrue(uploaded.name.startswith(f"LiveType_{os.environ['RELEASE_VERSION']}_{platform}_{arch}."))
-                config = {"productName": "LiveType", "version": os.environ["RELEASE_VERSION"]}
-                with patch.dict(os.environ, BUILD_PLATFORM=platform, BUILD_ARCH=arch,
-                                TAURI_ARTIFACT_PATHS=json.dumps([str(p) for p in paths])), \
-                     patch.object(MODULE, "api", return_value=self.draft), \
-                     patch.object(Path, "read_text", return_value=json.dumps(config)), \
-                     patch.object(MODULE, "gh", side_effect=upload) as gh:
-                    MODULE.upload("owner/repo", "nightly", 42)
-                self.assertEqual(gh.call_count, len(files))
-                self.assertTrue(all(path.read_bytes() == b"signed-bundle-bytes" for path in paths))
+        platform, arch = "darwin", "aarch64"
+        files = ["LiveType.app.tar.gz", "LiveType.app.tar.gz.sig", "LiveType.dmg"]
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in files]
+            for path in paths:
+                path.write_bytes(b"signed-bundle-bytes")
+            def upload(*args):
+                uploaded = Path(args[3])
+                self.assertEqual(uploaded.read_bytes(), b"signed-bundle-bytes")
+                self.assertEqual(args[:3], ("release", "upload", self.draft["tag_name"]))
+                self.assertTrue(uploaded.name.startswith(f"LiveType_{os.environ['RELEASE_VERSION']}_{platform}_{arch}."))
+            config = {"productName": "LiveType", "version": os.environ["RELEASE_VERSION"]}
+            with patch.dict(os.environ, BUILD_PLATFORM=platform, BUILD_ARCH=arch,
+                            TAURI_ARTIFACT_PATHS=json.dumps([str(p) for p in paths])), \
+                 patch.object(MODULE, "api", return_value=self.draft), \
+                 patch.object(Path, "read_text", return_value=json.dumps(config)), \
+                 patch.object(MODULE, "gh", side_effect=upload) as gh:
+                MODULE.upload("owner/repo", "nightly", 42)
+            self.assertEqual(gh.call_count, len(files))
+            self.assertTrue(all(path.read_bytes() == b"signed-bundle-bytes" for path in paths))
 
     def test_upload_retries_the_api_and_transfer_without_running_a_build(self):
         error = subprocess.CalledProcessError(1, "gh", stderr="Connect Timeout Error")
@@ -223,9 +221,10 @@ class PublicationTests(unittest.TestCase):
             path.write_text(json.dumps(manifest))
             args = ("owner/repo", 42, "nightly", manifest["version"], "nightly", Path(directory))
             self.assertEqual(MODULE.generate_manifest(*args), path)
-            with patch.dict(os.environ, SKIP_WINDOWS="false"):
-                with self.assertRaisesRegex(RuntimeError, "平台"):
-                    MODULE.generate_manifest(*args)
+            missing_platform = {**manifest, "platforms": {}}
+            path.write_text(json.dumps(missing_platform))
+            with self.assertRaisesRegex(RuntimeError, "平台"):
+                MODULE.generate_manifest(*args)
             manifest["source_commit_sha"] = "c" * 40
             path.write_text(json.dumps(manifest))
             with self.assertRaisesRegex(RuntimeError, "SHA"):

@@ -74,8 +74,9 @@ def upload(repo, channel, release_id):
     platform, arch = os.environ["BUILD_PLATFORM"], os.environ["BUILD_ARCH"]
     extensions = {
         "darwin": (".app.tar.gz.sig", ".app.tar.gz", ".dmg"),
-        "windows": (".exe.sig", ".exe"),
-    }[platform]
+    }.get(platform)
+    if extensions is None:
+        raise RuntimeError(f"不支持的构建平台：{platform}")
     assets = []
     for value in json.loads(os.environ["TAURI_ARTIFACT_PATHS"]):
         path = Path(value)
@@ -126,8 +127,6 @@ def generate_manifest(repo, release_id, tag, version, channel, directory):
     path = directory / "latest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
     required = {"darwin-aarch64"}
-    if os.environ.get("SKIP_WINDOWS") != "true":
-        required.add("windows-x86_64")
     if not required <= manifest["platforms"].keys() or not required <= manifest["installers"]["platform_installers"].keys():
         raise RuntimeError("更新清单缺少本次要求构建的平台")
     if manifest["version"] != version:
