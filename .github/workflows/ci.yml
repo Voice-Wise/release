@@ -82,3 +82,6 @@ jobs:
           bun run build
           bun scripts/test-rust.mjs
           bun scripts/test-functional.mjs
+
+      - name: Run frontend E2E tests
+        run: bun run test:e2e
