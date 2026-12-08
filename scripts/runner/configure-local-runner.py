@@ -39,7 +39,7 @@ def configure(root):
         "ACTIONS_RUNNER_HOOK_JOB_COMPLETED": str(hook),
         "CARGO_HOME": str(root / "tools/cargo"),
         "RUSTUP_HOME": str(root / "tools/rustup"),
-        "CARGO_BUILD_JOBS": "8",
+        "CARGO_BUILD_JOBS": "10",
         "BUN_INSTALL_CACHE_DIR": str(root / "cache/bun"),
         "TAURI_BUNDLER_DMG_IGNORE_CI": "false",
     }

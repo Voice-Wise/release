@@ -27,7 +27,7 @@ jobs:
     runs-on: ${{ vars.MACOS_BUILD_RUNNER || 'voicewise-m4' }}
     timeout-minutes: 30
     env:
-      CARGO_BUILD_JOBS: "8"
+      CARGO_BUILD_JOBS: "10"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -75,13 +75,39 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
-      - name: Install dependencies and run checks
+      - name: Install dependencies and run checks in parallel
+        shell: bash
         run: |
+          set -euo pipefail
           bun install --frozen-lockfile
-          bun run test:fe
-          bun run build
-          bun scripts/test-rust.mjs
-          bun scripts/test-functional.mjs
 
-      - name: Run frontend E2E tests
-        run: bun run test:e2e
+          bun run test:fe > "$RUNNER_TEMP/ci-fe.log" 2>&1 &
+          fe_pid=$!
+
+          bun run build > "$RUNNER_TEMP/ci-build.log" 2>&1 &
+          build_pid=$!
+
+          bun run test:e2e > "$RUNNER_TEMP/ci-e2e.log" 2>&1 &
+          e2e_pid=$!
+
+          rust_rc=0
+          bun scripts/test-rust.mjs --with-functional || rust_rc=$?
+
+          fe_rc=0
+          wait "$fe_pid" || fe_rc=$?
+          build_rc=0
+          wait "$build_pid" || build_rc=$?
+          e2e_rc=0
+          wait "$e2e_pid" || e2e_rc=$?
+
+          echo "=== test:fe (rc=$fe_rc) ==="
+          cat "$RUNNER_TEMP/ci-fe.log"
+          echo "=== build (rc=$build_rc) ==="
+          cat "$RUNNER_TEMP/ci-build.log"
+          echo "=== test:e2e (rc=$e2e_rc) ==="
+          cat "$RUNNER_TEMP/ci-e2e.log"
+
+          if [[ "$rust_rc" -ne 0 || "$fe_rc" -ne 0 || "$build_rc" -ne 0 || "$e2e_rc" -ne 0 ]]; then
+            echo "CI 门禁失败：rust=$rust_rc fe=$fe_rc build=$build_rc e2e=$e2e_rc" >&2
+            exit 1
+          fi

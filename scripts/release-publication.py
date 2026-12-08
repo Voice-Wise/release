@@ -219,22 +219,41 @@ def upload_one_asset(repo, tag_name, source_path, target_name):
     print(f"已上传：{target_name}", flush=True)
 
 
-def publish(repo, channel, *, verify_only=False):
+def delete_old_release_and_tag(repo, old_release_id, tag):
+    """使用底层 REST API 并发删除旧版本与同名 tag，消除 gh release delete 的串行等待。"""
+    def delete_release():
+        try:
+            retry_request(lambda: api(repo, f"releases/{old_release_id}", "DELETE"))
+        except subprocess.CalledProcessError as error:
+            if "HTTP 404" not in (error.stderr or ""):
+                raise
+
+    def delete_tag():
+        try:
+            retry_request(lambda: api(repo, f"git/refs/tags/{quote(tag, safe='')}", "DELETE"))
+        except subprocess.CalledProcessError as error:
+            stderr = error.stderr or ""
+            if "HTTP 404" not in stderr and "HTTP 422" not in stderr:
+                raise
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_rel = pool.submit(delete_release)
+        f_tag = pool.submit(delete_tag)
+        f_rel.result()
+        f_tag.result()
+
+
+def create_draft_state(repo, channel, *, verify_only=False):
     version = os.environ["RELEASE_VERSION"].strip()
     tag = "nightly" if channel == "nightly" else f"v{version}"
     config = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
     if config["version"] != version:
         raise RuntimeError(f"构建版本 {config['version']} 与发布版本 {version} 不一致")
 
-    assets_by_ext = collect_macos_assets(
-        json.loads(os.environ["TAURI_ARTIFACT_PATHS"]), version, config["productName"]
-    )
     old = find_release(repo, tag)
     if old and channel == "stable" and not verify_only:
         raise RuntimeError(f"正式版本 {tag} 已发布，拒绝覆盖")
 
-    source_sha = os.environ.get("SOURCE_COMMIT_SHA", "")
-    manifest = build_manifest(repo, tag, version, channel, assets_by_ext, source_sha=source_sha)
     body = read_release_body()
     draft = retry_request(
         lambda: api(repo, "releases", "POST", {
@@ -247,15 +266,79 @@ def publish(repo, channel, *, verify_only=False):
             "make_latest": "false",
         })
     )
+    return {
+        "repo": repo,
+        "channel": channel,
+        "version": version,
+        "tag": tag,
+        "product_name": config["productName"],
+        "draft_id": draft["id"],
+        "draft_tag": draft["tag_name"],
+        "old_release_id": old["id"] if old else None,
+        "body": body,
+    }
+
+
+def prepare_draft(repo, channel, draft_state_path, *, verify_only=False):
+    state = create_draft_state(repo, channel, verify_only=verify_only)
+    path = Path(draft_state_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"已预建私有草稿：{state['draft_tag']} (id={state['draft_id']})", flush=True)
+    return state
+
+
+def cleanup_draft(draft_state_path):
+    path = Path(draft_state_path)
+    if not path.is_file():
+        return
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        draft_id = state.get("draft_id")
+        repo = state.get("repo") or os.environ.get("GITHUB_REPOSITORY", "")
+        if draft_id and repo:
+            api(repo, f"releases/{draft_id}", "DELETE")
+            print(f"已清理未发布草稿：{draft_id}", flush=True)
+    except Exception as cleanup_error:  # noqa: BLE001
+        print(f"::warning::清理预建草稿失败：{cleanup_error}", file=sys.stderr, flush=True)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def publish(repo, channel, *, verify_only=False, draft_state_path=""):
+    state = None
+    state_file = Path(draft_state_path) if draft_state_path else None
+    if state_file and state_file.is_file():
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        version = os.environ["RELEASE_VERSION"].strip()
+        if state.get("version") != version or state.get("channel") != channel:
+            raise RuntimeError("预建草稿状态与当前发布版本或渠道不匹配")
+    else:
+        state = create_draft_state(repo, channel, verify_only=verify_only)
+
+    version = state["version"]
+    tag = state["tag"]
+    product_name = state["product_name"]
+    draft_id = state["draft_id"]
+    draft_tag_name = state["draft_tag"]
+    old_release_id = state.get("old_release_id")
+    body = state.get("body") or read_release_body()
+
     published = False
     try:
+        assets_by_ext = collect_macos_assets(
+            json.loads(os.environ["TAURI_ARTIFACT_PATHS"]), version, product_name
+        )
+        source_sha = os.environ.get("SOURCE_COMMIT_SHA", "")
+        manifest = build_manifest(repo, tag, version, channel, assets_by_ext, source_sha=source_sha)
+
         with tempfile.TemporaryDirectory() as manifest_dir:
             manifest_path = Path(manifest_dir) / "latest.json"
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             uploads = [*assets_by_ext.values(), (manifest_path, "latest.json")]
             with ThreadPoolExecutor(max_workers=len(uploads)) as pool:
                 futures = [
-                    pool.submit(upload_one_asset, repo, draft["tag_name"], src, name)
+                    pool.submit(upload_one_asset, repo, draft_tag_name, src, name)
                     for src, name in uploads
                 ]
                 for future in futures:
@@ -265,8 +348,8 @@ def publish(repo, channel, *, verify_only=False):
             print("构建资产和更新清单验证通过；保留公开版本，清理私有草稿。", flush=True)
             return
 
-        if old:
-            gh("release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag")
+        if old_release_id:
+            delete_old_release_and_tag(repo, old_release_id, tag)
         publication = {
             "tag_name": tag,
             "draft": False,
@@ -274,21 +357,26 @@ def publish(repo, channel, *, verify_only=False):
         }
         if body:
             publication["body"] = body
-        retry_request(lambda: api(repo, f"releases/{draft['id']}", "PATCH", publication))
+        retry_request(lambda: api(repo, f"releases/{draft_id}", "PATCH", publication))
         published = True
+        if state_file:
+            state_file.unlink(missing_ok=True)
         print(f"已公开发布：{tag} ({version})", flush=True)
     finally:
         if not published:
             try:
-                api(repo, f"releases/{draft['id']}", "DELETE")
+                api(repo, f"releases/{draft_id}", "DELETE")
             except Exception as cleanup_error:  # noqa: BLE001
-                print(f"::warning::清理未发布草稿 {draft['id']} 失败：{cleanup_error}", file=sys.stderr, flush=True)
+                print(f"::warning::清理未发布草稿 {draft_id} 失败：{cleanup_error}", file=sys.stderr, flush=True)
+            if state_file:
+                state_file.unlink(missing_ok=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["prepare", "patch-version", "publish"])
+    parser.add_argument("action", choices=["prepare", "patch-version", "prepare-draft", "cleanup-draft", "publish"])
     parser.add_argument("--channel", required=True, choices=["nightly", "stable"])
+    parser.add_argument("--draft-state", default="")
     args = parser.parse_args()
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     verify_only = os.environ.get("RELEASE_VERIFY_ONLY", "").lower() == "true"
@@ -297,8 +385,15 @@ def main():
     elif args.action == "patch-version":
         if args.channel == "nightly":
             patch_version_files(os.environ["RELEASE_VERSION"].strip())
+    elif args.action == "prepare-draft":
+        if not args.draft_state:
+            raise RuntimeError("prepare-draft 需要提供 --draft-state 路径")
+        prepare_draft(repo, args.channel, args.draft_state, verify_only=verify_only)
+    elif args.action == "cleanup-draft":
+        if args.draft_state:
+            cleanup_draft(args.draft_state)
     else:
-        publish(repo, args.channel, verify_only=verify_only)
+        publish(repo, args.channel, verify_only=verify_only, draft_state_path=args.draft_state)
 
 
 if __name__ == "__main__":

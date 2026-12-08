@@ -133,14 +133,15 @@ class PublicationTests(unittest.TestCase):
 
         def fake_api(repo, path, method="GET", payload=None):
             api_calls.append((method, path, payload))
+            if method == "DELETE":
+                # 必须在 4 个资产全部上传完成后才删除旧 nightly release 与 tag。
+                self.assertEqual(len(uploaded), 4)
             return draft
 
         def fake_gh(*args):
             if args[:2] == ("release", "upload"):
                 file_path = Path(args[3])
                 uploaded[file_path.name] = file_path.read_bytes()
-            elif args[:2] == ("release", "delete"):
-                self.assertEqual(len(uploaded), 4)
 
         with patch.dict(os.environ, RELEASE_VERSION=version, SOURCE_COMMIT_SHA="a" * 40,
                         TAURI_ARTIFACT_PATHS=json.dumps(paths), RELEASE_BODY_FILE=str(body_file)), \
@@ -158,10 +159,53 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(uploaded[f"LiveType_{version}_darwin_aarch64.dmg"], b"dmg-bytes")
         manifest = json.loads(uploaded["latest.json"].decode("utf-8"))
         self.assertEqual(manifest["source_commit_sha"], "a" * 40)
-        self.assertEqual([c[:2] for c in api_calls], [("POST", "releases"), ("PATCH", "releases/42")])
+        self.assertEqual(api_calls[0][:2], ("POST", "releases"))
+        self.assertEqual(
+            set(c[:2] for c in api_calls[1:3]),
+            {("DELETE", "releases/7"), ("DELETE", "git/refs/tags/nightly")},
+        )
+        self.assertEqual(api_calls[-1][:2], ("PATCH", "releases/42"))
         self.assertEqual(api_calls[-1][2]["tag_name"], "nightly")
         self.assertEqual(api_calls[-1][2]["make_latest"], "false")
         self.assertIn("极速构建", api_calls[-1][2]["body"])
+
+    def test_prepare_draft_reused_by_publish_without_recreating_draft(self):
+        version = "2.3.1-nightly.1"
+        write_project_files(self.root, version)
+        paths = write_bundle_artifacts(self.root, version)
+        draft_state = self.root / "draft-state.json"
+        draft = {"id": 55, "draft": True, "tag_name": "build-nightly-123-2"}
+        api_calls = []
+
+        def fake_api(repo, path, method="GET", payload=None):
+            api_calls.append((method, path))
+            return draft
+
+        with patch.dict(os.environ, RELEASE_VERSION=version, SOURCE_COMMIT_SHA="a" * 40,
+                        TAURI_ARTIFACT_PATHS=json.dumps(paths)), \
+             patch.object(MODULE, "find_release", return_value={"id": 19}), \
+             patch.object(MODULE, "api", side_effect=fake_api), \
+             patch.object(MODULE, "gh"):
+            MODULE.prepare_draft("Voice-Wise/release", "nightly", str(draft_state))
+            self.assertTrue(draft_state.is_file())
+            MODULE.publish("Voice-Wise/release", "nightly", draft_state_path=str(draft_state))
+
+        # 仅在 prepare-draft 创建一次草稿，publish 直接上传并翻牌，不再重复 POST releases。
+        self.assertEqual(api_calls.count(("POST", "releases")), 1)
+        self.assertEqual(api_calls[-1], ("PATCH", "releases/55"))
+        self.assertFalse(draft_state.exists())
+
+    def test_cleanup_draft_deletes_prepared_draft_and_state_file(self):
+        draft_state = self.root / "draft-state.json"
+        draft_state.write_text(
+            json.dumps({"repo": "Voice-Wise/release", "draft_id": 77}),
+            encoding="utf-8",
+        )
+        api_calls = []
+        with patch.object(MODULE, "api", side_effect=lambda repo, path, method="GET", payload=None: api_calls.append((method, path))):
+            MODULE.cleanup_draft(str(draft_state))
+        self.assertEqual(api_calls, [("DELETE", "releases/77")])
+        self.assertFalse(draft_state.exists())
 
     def test_publish_stable_verify_only_cleans_draft_and_preserves_public(self):
         version = "2.2.0"
