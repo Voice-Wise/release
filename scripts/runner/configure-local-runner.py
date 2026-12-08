@@ -40,6 +40,7 @@ def configure(root):
         "CARGO_HOME": str(root / "tools/cargo"),
         "RUSTUP_HOME": str(root / "tools/rustup"),
         "CARGO_BUILD_JOBS": "10",
+        "CARGO_BUILD_RUSTC_WRAPPER": "",
         "BUN_INSTALL_CACHE_DIR": str(root / "cache/bun"),
         "TAURI_BUNDLER_DMG_IGNORE_CI": "false",
     }

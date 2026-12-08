@@ -28,8 +28,11 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "10"
+      CARGO_BUILD_RUSTC_WRAPPER: ""
       CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_INCREMENTAL: "true"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_INCREMENTAL: "true"
     steps:
       - name: Checkout private source code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
