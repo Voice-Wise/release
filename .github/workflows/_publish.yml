@@ -160,7 +160,6 @@ jobs:
           RELEASE_VERIFY_ONLY: ${{ inputs.verify_only }}
           TAURI_ARTIFACT_PATHS: ${{ steps.build-macos.outputs.artifactPaths }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_SOURCEMAP_DIR: dist
         run: |
           set -euo pipefail
           sentry_pid=""
