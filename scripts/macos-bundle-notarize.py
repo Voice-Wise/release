@@ -6,6 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ import time
 
 
 NOTARY_SENSITIVE_FLAGS = {"--password"}
+DEFAULT_SMOKE_LAUNCH_SECONDS = 5.5
 
 
 def log(message):
@@ -245,6 +248,152 @@ def staple_and_validate(target_path):
     raise last_error
 
 
+def resolve_app_executable(app_path):
+    """解析 .app 包内主可执行文件路径，优先读取 Info.plist 的 CFBundleExecutable。"""
+    executable_name = "livetype"
+    info_plist = app_path / "Contents" / "Info.plist"
+    if info_plist.is_file():
+        plist_data = plistlib.loads(info_plist.read_bytes())
+        candidate = str(plist_data.get("CFBundleExecutable", "")).strip()
+        if candidate:
+            executable_name = candidate
+    exe_path = app_path / "Contents" / "MacOS" / executable_name
+    if not exe_path.is_file():
+        raise RuntimeError(f"未找到 .app 主可执行文件：{exe_path}")
+    return exe_path
+
+
+def list_diagnostic_reports(executable_name, report_dirs=None):
+    """列举 macOS DiagnosticReports 中与目标可执行文件相关的崩溃日志路径。"""
+    dirs = (
+        [Path(d) for d in report_dirs]
+        if report_dirs is not None
+        else [
+            Path.home() / "Library" / "Logs" / "DiagnosticReports",
+            Path("/Library/Logs/DiagnosticReports"),
+        ]
+    )
+    prefix = executable_name.lower()
+    matched = set()
+    for directory in dirs:
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            lower_name = entry.name.lower()
+            if (
+                entry.is_file()
+                and lower_name.endswith((".ips", ".crash"))
+                and (lower_name.startswith(f"{prefix}-") or lower_name.startswith(f"{prefix}_"))
+            ):
+                matched.add(entry)
+    return matched
+
+
+def read_tail_text(path, max_chars=1200):
+    if not path.is_file():
+        return ""
+    content = path.read_text(encoding="utf-8", errors="replace").strip()
+    return content[-max_chars:] if len(content) > max_chars else content
+
+
+def smoke_test_app_launch(app_path, *, duration_seconds=DEFAULT_SMOKE_LAUNCH_SECONDS, report_dirs=None):
+    """在完全隔离的临时 HOME/TMPDIR 中启动真实签名公证后的 .app，强断言持续存活且无新崩溃报告。"""
+    exe_path = resolve_app_executable(app_path)
+    before_reports = list_diagnostic_reports(exe_path.name, report_dirs=report_dirs)
+    t0 = time.monotonic()
+
+    with tempfile.TemporaryDirectory(prefix="vw-app-smoke-") as temp_dir:
+        temp_root = Path(temp_dir)
+        smoke_home = temp_root / "home"
+        smoke_tmp = temp_root / "tmp"
+        smoke_home.mkdir()
+        smoke_tmp.mkdir()
+
+        smoke_env = os.environ.copy()
+        smoke_env["HOME"] = str(smoke_home)
+        smoke_env["LIVETYPE_TEST_HOME_DIR"] = str(smoke_home)
+        smoke_env["TMPDIR"] = str(smoke_tmp)
+        smoke_env["RUST_BACKTRACE"] = "1"
+
+        log(
+            f"开始真机 .app 隔离启动冒烟（要求持续存活 {duration_seconds:.1f}s）："
+            f"{exe_path}（HOME={smoke_home}）"
+        )
+        proc = subprocess.Popen(
+            [str(exe_path)],
+            env=smoke_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        survived = False
+        stdout_text = ""
+        stderr_text = ""
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=duration_seconds)
+        except subprocess.TimeoutExpired:
+            survived = True
+            proc.terminate()
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                stdout_text, stderr_text = proc.communicate()
+
+        elapsed = time.monotonic() - t0
+        app_log_tail = read_tail_text(smoke_home / ".livetype" / "logs" / "latest.jsonl")
+        if duration_seconds >= 1.0:
+            time.sleep(0.2)
+        new_reports = sorted(
+            list_diagnostic_reports(exe_path.name, report_dirs=report_dirs) - before_reports
+        )
+
+        if not survived:
+            rc = proc.returncode
+            if rc is not None and rc < 0:
+                try:
+                    sig_name = signal.Signals(-rc).name
+                except ValueError:
+                    sig_name = f"SIG{-rc}"
+                reason = f"进程被信号终止（{sig_name}, rc={rc}）"
+            elif rc == 0:
+                reason = "进程在冒烟窗口内提前以 exit(0) 退出（可能发生单实例冲突或启动异常）"
+            else:
+                reason = f"进程在冒烟窗口内异常退出（rc={rc}）"
+
+            details = [f"真机 .app 隔离启动冒烟失败（存活 {elapsed:.2f}s < {duration_seconds:.1f}s）：{reason}"]
+            if new_reports:
+                details.append("新增崩溃报告：" + ", ".join(str(p) for p in new_reports))
+            if stderr_text and stderr_text.strip():
+                details.append("stderr:\n" + stderr_text.strip()[-1200:])
+            if stdout_text and stdout_text.strip():
+                details.append("stdout:\n" + stdout_text.strip()[-800:])
+            if app_log_tail:
+                details.append("latest.jsonl:\n" + app_log_tail)
+            raise RuntimeError("\n".join(details))
+
+        if new_reports:
+            raise RuntimeError(
+                "真机 .app 隔离启动冒烟检测到新增崩溃报告："
+                + ", ".join(str(p) for p in new_reports)
+            )
+
+        log(
+            f"真机 .app 隔离启动冒烟通过：持续存活 {duration_seconds:.1f}s（总耗时 {elapsed:.2f}s），"
+            f"已优雅回收且无新增 DiagnosticReports 崩溃日志"
+        )
+        if app_log_tail:
+            startup_lines = [
+                line
+                for line in app_log_tail.splitlines()
+                if "app.setup" in line or "background_warmup_done" in line
+            ]
+            if startup_lines:
+                log(f"启动冒烟关键日志：{startup_lines[-1]}")
+
+
 def build_updater_archive_and_sig(app_path):
     """在 .app 装订公证票据后生成 Tauri Updater 所需的 .app.tar.gz 与 minisign .sig。"""
     tar_gz_path = app_path.parent / f"{app_path.name}.tar.gz"
@@ -393,7 +542,10 @@ def execute(args):
 
         log(f"双 Staple 校验与更新包签名完成，耗时 {time.monotonic() - t_post:.2f}s")
 
-        # 5. 收口公证空窗期间的后台并发任务
+        # 5. 真机 .app 隔离启动冒烟验收：强断言签名公证后的真实产物持续存活且无崩溃
+        smoke_test_app_launch(app_path)
+
+        # 6. 收口公证空窗期间的后台并发任务
         failed_tasks = []
         for task_name, handle in bg_tasks.items():
             rc = finish_background_task(task_name, handle)

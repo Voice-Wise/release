@@ -3,6 +3,8 @@
 import importlib.util
 import json
 import os
+import plistlib
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -187,6 +189,76 @@ class MacosBundleNotarizeTests(unittest.TestCase):
                 MODULE.execute(args)
 
         self.assertEqual(len(cleanup_called), 1)
+
+    def _create_fake_app(self, shell_body, exe_name="livetype"):
+        app_path = self.root / "LiveType.app"
+        macos_dir = app_path / "Contents" / "MacOS"
+        macos_dir.mkdir(parents=True, exist_ok=True)
+        info_plist = app_path / "Contents" / "Info.plist"
+        info_plist.write_bytes(plistlib.dumps({"CFBundleExecutable": exe_name}))
+        exe_path = macos_dir / exe_name
+        exe_path.write_text(f"#!/bin/sh\n{shell_body}\n", encoding="utf-8")
+        exe_path.chmod(exe_path.stat().st_mode | stat.S_IXUSR)
+        return app_path
+
+    def test_smoke_test_app_launch_passes_with_isolated_env(self):
+        env_dump = self.root / "captured-env.txt"
+        app_path = self._create_fake_app(
+            f"""
+mkdir -p "$HOME/.livetype/logs"
+printf '{{"text":"action=app.setup.background_warmup_done"}}\\n' > "$HOME/.livetype/logs/latest.jsonl"
+printf '%s\\n%s\\n%s\\n' "$HOME" "$LIVETYPE_TEST_HOME_DIR" "$TMPDIR" > "{env_dump}"
+exec sleep 10
+"""
+        )
+        reports_dir = self.root / "DiagnosticReports"
+        reports_dir.mkdir()
+
+        MODULE.smoke_test_app_launch(
+            app_path, duration_seconds=1.0, report_dirs=[reports_dir]
+        )
+
+        lines = env_dump.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 3)
+        captured_home, captured_test_home, captured_tmp = lines
+        self.assertNotEqual(captured_home, str(Path.home()))
+        self.assertEqual(captured_home, captured_test_home)
+        self.assertTrue(captured_tmp.endswith("/tmp"))
+
+    def test_smoke_test_app_launch_fails_on_crash_signal(self):
+        app_path = self._create_fake_app("kill -SEGV $$")
+        reports_dir = self.root / "DiagnosticReports"
+        reports_dir.mkdir()
+
+        with self.assertRaisesRegex(RuntimeError, "SIGSEGV"):
+            MODULE.smoke_test_app_launch(
+                app_path, duration_seconds=1.0, report_dirs=[reports_dir]
+            )
+
+    def test_smoke_test_app_launch_fails_on_early_zero_exit(self):
+        app_path = self._create_fake_app("exit 0")
+        reports_dir = self.root / "DiagnosticReports"
+        reports_dir.mkdir()
+
+        with self.assertRaisesRegex(RuntimeError, "exit\\(0\\)"):
+            MODULE.smoke_test_app_launch(
+                app_path, duration_seconds=1.0, report_dirs=[reports_dir]
+            )
+
+    def test_smoke_test_app_launch_fails_when_new_diagnostic_report_appears(self):
+        reports_dir = self.root / "DiagnosticReports"
+        reports_dir.mkdir()
+        app_path = self._create_fake_app(
+            f"""
+printf 'crash\\n' > "{reports_dir}/livetype-2026-12-09-999999.ips"
+exec sleep 10
+"""
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "新增崩溃报告"):
+            MODULE.smoke_test_app_launch(
+                app_path, duration_seconds=1.0, report_dirs=[reports_dir]
+            )
 
 
 if __name__ == "__main__":
