@@ -81,12 +81,13 @@ class MacosBundleNotarizeTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "", "")
 
         failed_probe = subprocess.CompletedProcess(["diskutil"], 1, "", "Unknown verb image")
-        with patch.object(MODULE.subprocess, "run", return_value=failed_probe), \
+        with patch.object(MODULE.subprocess, "run", return_value=failed_probe) as probe_run, \
              patch.object(MODULE, "run_cmd", side_effect=fake_run_cmd):
             MODULE.create_fast_dmg(app_path, dmg_path, "LiveType", "Developer ID")
 
         self.assertTrue(dmg_path.is_file())
-        self.assertTrue(any(cmd[0] == "hdiutil" and "UDZO" in cmd for cmd in invoked))
+        self.assertIn("ULMO", probe_run.call_args.args[0])
+        self.assertTrue(any(cmd[0] == "hdiutil" and "ULMO" in cmd for cmd in invoked))
         self.assertTrue(any(cmd[:3] == ["codesign", "--force", "--sign"] for cmd in invoked))
 
     def test_submit_notarization_accepts_and_rejects_invalid_status(self):

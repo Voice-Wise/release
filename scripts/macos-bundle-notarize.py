@@ -127,7 +127,7 @@ def create_fast_dmg(app_path, dmg_path, volume_name, signing_identity):
             "create",
             "from",
             "--format",
-            "UDZO",
+            "ULMO",
             "--volumeName",
             volume_name,
             str(stage_dir),
@@ -155,7 +155,7 @@ def create_fast_dmg(app_path, dmg_path, volume_name, signing_identity):
                     "-fs",
                     "HFS+",
                     "-format",
-                    "UDZO",
+                    "ULMO",
                     str(dmg_path),
                 ]
             )
